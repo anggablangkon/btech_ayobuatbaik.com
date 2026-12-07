@@ -15,4 +15,5 @@ Route::middleware(["web", "throttle:60,1"])->group(function () {
     Route::post("/donation/{programDonasiId}", [DonasiController::class, "store"]);
 });
 
-Route::post("/midtrans/notification", [DonasiController::class, "notification"]);
+Route::post("/midtrans/notification", [DonasiController::class, "notification"])
+    ->middleware("throttle:120,1");

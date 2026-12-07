@@ -25,8 +25,8 @@ class StoreDonationRequest extends FormRequest
             'donor_name' => 'required|string|max:255',
             'donor_email' => 'nullable|email|max:255',
             'donor_phone' => 'required|string|max:20',
-            'amount' => 'required|integer|min:1000',
-            'donation_type' => 'required|string',
+            'amount' => 'required|integer|min:1000|max:1000000000',
+            'donation_type' => 'required|string|max:50|regex:/^[a-zA-Z0-9_\-\s]+$/',
             'note' => 'nullable|string|max:500',
         ];
     }

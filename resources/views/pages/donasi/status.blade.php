@@ -53,7 +53,7 @@
                         fbq('track', 'Donate', {
                             value: {{ $donation->amount }},
                             currency: 'IDR',
-                            content_name: '{{ $donation->program->title }}',
+                            content_name: @json($donation->program->title),
                             content_category: 'Donasi',
                             content_ids: ['{{ $donation->program->id }}'],
                             content_type: 'product'
@@ -87,12 +87,12 @@
                 </div>
                 <div class="flex justify-between">
                     <span class="text-gray-500">No. HP:</span>
-                    <span class="font-medium">{{ $donation->donor_phone }}</span>
+                    <span class="font-medium">{{ $displayPhone }}</span>
                 </div>
-                @if($donation->donor_email)
+                @if($displayEmail)
                 <div class="flex justify-between">
                     <span class="text-gray-500">Email:</span>
-                    <span class="font-medium text-sm">{{ $donation->donor_email }}</span>
+                    <span class="font-medium text-sm">{{ $displayEmail }}</span>
                 </div>
                 @endif
                 <div class="flex justify-between items-center pt-2 border-t">
@@ -104,7 +104,7 @@
                         {{ strtoupper($donation->status) }}
                     </span>
                 </div>
-                @if (in_array($donation->status, ['pending']) && $donation->status_change_at)
+                @if (in_array($donation->status, ['pending']) && $donation->expires_at)
                     <div class="flex justify-between text-xs text-red-600 pt-2 border-t bg-red-50 -mx-3 px-3 py-2 rounded">
                         <span class="flex items-center gap-1">
                             <i class="fas fa-clock"></i>
@@ -230,7 +230,7 @@
                 fbq('track', 'InitiateCheckout', {
                     value: {{ $donation->amount }},
                     currency: 'IDR',
-                    content_name: '{{ $donation->program->title }}',
+                    content_name: @json($donation->program->title),
                     content_ids: ['{{ $donation->program->id }}'],
                     content_type: 'product'
                 });

@@ -10,12 +10,14 @@ use App\Models\ProgramDonasi;
 use App\Support\MidtransFeeEstimator;
 use App\Models\User;
 use Exception;
-use Http;
 use Illuminate\Http\Request;
 use App\Http\Requests\StoreDonationRequest;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Carbon;
-use Log;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 use Midtrans\Config;
 use Midtrans\Snap;
 
@@ -37,6 +39,12 @@ class DonasiController extends Controller
         try {
             $programDonasi = ProgramDonasi::findOrFail($programDonasiId);
 
+            if ($programDonasi->status !== 'active') {
+                return response()->json([
+                    'message' => 'Program donasi saat ini tidak aktif.',
+                ], 422);
+            }
+
             $snapToken = null;
             $donation = null;
             $userId = null;
@@ -57,7 +65,7 @@ class DonasiController extends Controller
                 // 1. CREATE DONATION
                 $timestamp = now();
                 $donation = Donation::create([
-                    'donation_code' => 'DON-' . date('YmdHis') . '-' . rand(1000, 9999),
+                    'donation_code' => 'DON-' . $timestamp->format('YmdHis') . '-' . Str::upper(Str::random(8)),
                     'program_donasi_id' => $programDonasi->id,
                     'donor_name' => $validated['donor_name'],
                     'donor_phone' => $validated['donor_phone'],
@@ -142,10 +150,14 @@ class DonasiController extends Controller
                 'donation_code' => $donation->donation_code,
             ]);
         } catch (Exception $e) {
+            Log::error('Donation store failed', [
+                'program_id' => $programDonasiId,
+                'error' => $e->getMessage(),
+            ]);
+
             return response()->json(
                 [
                     'message' => 'Gagal memproses donasi. Silakan coba lagi.',
-                    'error_detail' => $e->getMessage(),
                 ],
                 500,
             );
@@ -154,99 +166,163 @@ class DonasiController extends Controller
 
     public function notification(Request $request)
     {
+        $serverKey = (string) config('services.midtrans.serverKey');
+        if ($serverKey === '') {
+            Log::error('Midtrans notification rejected: serverKey not configured');
+
+            return response()->json(['message' => 'Server configuration error'], 500);
+        }
+
+        $orderId = (string) $request->input('order_id', '');
+        $statusCode = (string) $request->input('status_code', '');
+        $grossAmount = (string) $request->input('gross_amount', '');
+        $signatureKey = (string) $request->input('signature_key', '');
+
+        if ($orderId === '' || $statusCode === '' || $grossAmount === '' || $signatureKey === '') {
+            Log::warning('Midtrans notification rejected: missing required signature fields', [
+                'order_id' => $orderId,
+                'ip' => $request->ip(),
+            ]);
+
+            return response()->json(['message' => 'Invalid notification payload'], 400);
+        }
+
+        $expectedSignature = hash('sha512', $orderId . $statusCode . $grossAmount . $serverKey);
+        if (! hash_equals($expectedSignature, $signatureKey)) {
+            Log::warning('Midtrans notification rejected: invalid signature', [
+                'order_id' => $orderId,
+                'ip' => $request->ip(),
+            ]);
+
+            return response()->json(['message' => 'Invalid signature'], 403);
+        }
+
         // Log callback tanpa data sensitif
-        Log::debug('Midtrans callback received', ['order_id' => $request->input('order_id'), 'status' => $request->input('transaction_status')]);
+        Log::debug('Midtrans callback received', [
+            'order_id' => $orderId,
+            'status' => $request->input('transaction_status'),
+        ]);
+
         $notif = $request->all();
+        $postCommitContext = null;
 
-        DB::transaction(function () use ($notif) {
-            $status = $notif['transaction_status'];
-            $orderId = $notif['order_id'];
+        $txResult = DB::transaction(function () use ($notif, $orderId, &$postCommitContext) {
+            $txStatus = (string) ($notif['transaction_status'] ?? '');
+            $fraudStatus = (string) ($notif['fraud_status'] ?? '');
 
-            // extract original order_id (remove -R suffix if exist)
+            // Extract original order_id (remove -R suffix if present) and use exact lookup
             $originalOrderId = explode('-R', $orderId)[0];
+            $lookupCodes = array_values(array_unique(array_filter([$orderId, $originalOrderId])));
 
             $donation = Donation::with('program')
-                ->where('donation_code', $orderId)
-                ->orWhere('donation_code', 'LIKE', $originalOrderId . '%')
+                ->whereIn('donation_code', $lookupCodes)
                 ->lockForUpdate()
-                ->firstOrFail();
+                ->first();
+
+            if (! $donation) {
+                return ['code' => 404, 'message' => 'Donation not found'];
+            }
+
+            // Guard against tampered gross_amount relative to stored donation amount
+            $notifGrossAmount = $this->parseMoneyValue($notif['gross_amount'] ?? null);
+            if ($notifGrossAmount !== null && $donation->isMidtransDonation() && $notifGrossAmount !== (int) $donation->amount) {
+                Log::critical('Midtrans gross_amount mismatch', [
+                    'donation_code' => $donation->donation_code,
+                    'expected' => $donation->amount,
+                    'received' => $notifGrossAmount,
+                ]);
+
+                return ['code' => 422, 'message' => 'Amount mismatch'];
+            }
+
+            $oldStatus = $donation->status;
+
+            // Never downgrade or re-process an already settled donation
+            if ($oldStatus === 'success') {
+                return ['code' => 200, 'message' => 'OK'];
+            }
 
             $donation->fill($this->buildFinancialTrackingUpdates($notif, $donation));
             $donation->save();
 
-            if ($donation->status === $status) {
-                // Log::info("Skip Callback status {$status} sudah pernah diproses");
-                return;
+            $targetStatus = match ($txStatus) {
+                'capture' => match ($fraudStatus) {
+                    'challenge' => 'pending',
+                    'deny' => 'failed',
+                    default => 'success',
+                },
+                'settlement' => 'success',
+                'pending' => 'pending',
+                'expire' => 'expired',
+                'cancel', 'deny' => 'failed',
+                default => null,
+            };
+
+            if ($targetStatus === 'success') {
+                $donation->setStatusSuccess();
+                if ($donation->program) {
+                    $donation->program->increment('collected_amount', $donation->amount);
+                }
+
+                Cache::forget('dashboard_stats');
+                Cache::forget('featured_programs');
+                Cache::forget('other_programs');
+                Cache::forget('latest_prayers');
+                Cache::forget("donors_count_{$donation->program_donasi_id}");
+
+                $postCommitContext = [
+                    'donation' => $donation,
+                    'programName' => $donation->program?->title ?? 'Program Donasi',
+                ];
+            } elseif ($targetStatus === 'pending' && $oldStatus !== 'pending') {
+                $donation->setStatusPending();
+                Log::debug("Status PENDING: {$donation->donation_code}");
+            } elseif ($targetStatus === 'expired' && $oldStatus !== 'expired') {
+                $donation->setStatusExpired();
+                Log::debug("Status {$orderId} changed to expired");
+            } elseif ($targetStatus === 'failed' && $oldStatus !== 'failed') {
+                $donation->setStatusFailed();
+                Log::debug("Status {$orderId} changed to {$txStatus}");
             }
 
-            // 🔥 CEK STATUS LAMA
-            $oldStatus = $donation->status;
-            // Log::info("Order {$orderId}: Status LAMA = {$oldStatus}, Status BARU = {$status}");
+            return ['code' => 200, 'message' => 'OK'];
+        });
 
-            $phone = preg_replace('/^0/', '62', $donation->donor_phone);
-            $programName = $donation->program->title;
-            $amount = number_format($donation->amount, 0, ',', '.');
+        if ($txResult['code'] !== 200) {
+            return response()->json(['message' => $txResult['message']], $txResult['code']);
+        }
 
-            // ==============================
-            // STATUS: SUCCESS / SETTLEMENT
-            // ==============================
-            if ($status === 'capture' || $status === 'settlement') {
-                // HANYA KIRIM JIKA STATUS BERUBAH
-                if ($oldStatus !== 'success') {
-                    $donation->setStatusSuccess();
-                    $donation->program->increment('collected_amount', $donation->amount);
+        // Dispatch external notifications after DB lock is released
+        if ($postCommitContext !== null) {
+            /** @var Donation $settledDonation */
+            $settledDonation = $postCommitContext['donation'];
+            $programName = $postCommitContext['programName'];
+            $phone = preg_replace('/^0/', '62', (string) $settledDonation->donor_phone);
+            $amount = number_format($settledDonation->amount, 0, ',', '.');
 
-                    // Meta Pixel: Server-side donasi event
-                    $this->sendMetaPixelEvent(
-                        'Donate',
-                        [
-                            'content_name' => $programName,
-                            'content_category' => 'Donation',
-                            'content_ids' => [$donation->program_donasi_id],
-                            'value' => $donation->amount,
-                            'currency' => 'IDR',
-                            'transaction_id' => $donation->donation_code,
-                        ],
-                        $donation,
-                        $donation->donation_code,
-                    );
-                    $message = "Assalamualaikum Warahmatullahi Wabarakatuh 🙏
-Terima kasih *{$donation->donor_name}* atas donasi Anda.
+            $this->sendMetaPixelEvent(
+                'Donate',
+                [
+                    'content_name' => $programName,
+                    'content_category' => 'Donation',
+                    'content_ids' => [$settledDonation->program_donasi_id],
+                    'value' => $settledDonation->amount,
+                    'currency' => 'IDR',
+                    'transaction_id' => $settledDonation->donation_code,
+                ],
+                $settledDonation,
+                $settledDonation->donation_code,
+            );
+
+            $message = "Assalamualaikum Warahmatullahi Wabarakatuh 🙏
+Terima kasih *{$settledDonation->donor_name}* atas donasi Anda.
 📌 *Status:* BERHASIL
 📌 *Program:* {$programName}
 📌 *Nominal:* Rp {$amount}
 Semoga Allah membalas semua kebaikan Anda. Aamiin 🤲";
-                    Log::debug("WA SUCCESS sent for {$donation->donation_code}");
-                    Fonnte::send($phone, $message);
-                }
-            }
-
-            // ==============================
-            // STATUS: PENDING
-            // ==============================
-            elseif ($status === 'pending') {
-                // 🔥 HANYA KIRIM JIKA STATUS BERUBAH
-                if ($oldStatus !== 'pending') {
-                    $donation->setStatusPending();
-                    Log::debug("Status PENDING: {$donation->donation_code}");
-                } else {
-                    // Skip WA PENDING - status sudah pending sebelumnya
-                }
-            }
-
-            // =========================================
-            // 3) EXPIRE / CANCEL / DENY
-            // =========================================
-            elseif (in_array($status, ['expire', 'cancel', 'deny'])) {
-                // ubah status tapi TIDAK mengirim WA
-                if ($status === 'expire' && $oldStatus !== 'expired') {
-                    $donation->setStatusExpired();
-                } elseif ($oldStatus !== 'failed' && $status !== 'expire') {
-                    $donation->setStatusFailed();
-                }
-                Log::debug("Status {$orderId} changed to {$status}");
-            }
-        });
+            Log::debug("WA SUCCESS sent for {$settledDonation->donation_code}");
+            Fonnte::send($phone, $message);
+        }
 
         return response()->json(['message' => 'OK']);
     }
@@ -334,7 +410,54 @@ Semoga Allah membalas semua kebaikan Anda. Aamiin 🤲";
             $snapToken = $donation->snap_token;
         }
 
-        return view('pages.donasi.status', compact('donation', 'recentDonation', 'isDeletable', 'snapToken'));
+        $user = auth()->user();
+        $isAdmin = $user !== null
+            && array_key_exists('is_admin', $user->getAttributes())
+            && (bool) $user->is_admin;
+
+        $canViewFullPii = $user !== null && (
+            $isAdmin
+            || ($donation->user_id !== null && (int) $user->id === (int) $donation->user_id)
+        );
+
+        $displayPhone = $canViewFullPii
+            ? $donation->donor_phone
+            : $this->maskPhone((string) $donation->donor_phone);
+
+        $displayEmail = $canViewFullPii
+            ? $donation->donor_email
+            : $this->maskEmail($donation->donor_email);
+
+        return view('pages.donasi.status', compact(
+            'donation',
+            'recentDonation',
+            'isDeletable',
+            'snapToken',
+            'displayPhone',
+            'displayEmail'
+        ));
+    }
+
+    private function maskPhone(string $phone): string
+    {
+        $length = strlen($phone);
+        if ($length <= 4) {
+            return str_repeat('*', $length);
+        }
+
+        return substr($phone, 0, 4) . str_repeat('*', max(0, $length - 7)) . substr($phone, -3);
+    }
+
+    private function maskEmail(?string $email): ?string
+    {
+        if (empty($email) || ! str_contains($email, '@')) {
+            return null;
+        }
+
+        [$local, $domain] = explode('@', $email, 2);
+        $visible = substr($local, 0, min(2, strlen($local)));
+
+        return $visible . str_repeat('*', max(3, strlen($local) - strlen($visible))) . '@' . $domain;
     }
 
     private function sendMetaPixelEvent($eventName, $customData, $donation, $eventId = null)
@@ -396,7 +519,7 @@ Semoga Allah membalas semua kebaikan Anda. Aamiin 🤲";
                 $eventData['event_id'] = $eventId;
             }
 
-            $response = Http::post("https://graph.facebook.com/v18.0/{$pixelId}/events", [
+            $response = Http::timeout(5)->post("https://graph.facebook.com/v18.0/{$pixelId}/events", [
                 'data' => [$eventData],
                 'access_token' => $accessToken,
             ]);

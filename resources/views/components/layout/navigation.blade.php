@@ -1,7 +1,9 @@
 @php
-    function isActive($pattern)
-    {
-        return request()->is($pattern) ? 'active' : '';
+    if (! function_exists('isActive')) {
+        function isActive($pattern)
+        {
+            return request()->is($pattern) ? 'active' : '';
+        }
     }
 @endphp
 <nav class="mobile-nav">

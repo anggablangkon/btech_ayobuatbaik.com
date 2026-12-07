@@ -15,6 +15,25 @@ class DonationFinancialTrackingTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function setUp(): void
+    {
+        parent::setUp();
+        config(['services.midtrans.serverKey' => 'test-midtrans-server-key']);
+    }
+
+    private function signMidtransPayload(array $payload): array
+    {
+        $statusCode = (string) ($payload['status_code'] ?? '200');
+        $grossAmount = (string) $payload['gross_amount'];
+        $orderId = (string) $payload['order_id'];
+        $serverKey = (string) config('services.midtrans.serverKey');
+
+        return array_merge($payload, [
+            'status_code' => $statusCode,
+            'signature_key' => hash('sha512', $orderId . $statusCode . $grossAmount . $serverKey),
+        ]);
+    }
+
     private function createProgram(): ProgramDonasi
     {
         $kategori = KategoriDonasi::create([
@@ -44,6 +63,8 @@ class DonationFinancialTrackingTest extends TestCase
     #[Test]
     public function midtrans_notification_menyimpan_metadata_finansial_dan_menandai_reconciliation(): void
     {
+        config(['services.midtrans.fee_estimator.flat_fees.bank_transfer' => null]);
+
         $program = $this->createProgram();
 
         $donation = Donation::create([
@@ -58,13 +79,13 @@ class DonationFinancialTrackingTest extends TestCase
             'status' => 'pending',
         ]);
 
-        $response = $this->postJson('/api/midtrans/notification', [
+        $response = $this->postJson('/api/midtrans/notification', $this->signMidtransPayload([
             'order_id' => $donation->donation_code,
             'transaction_status' => 'settlement',
             'payment_type' => 'bank_transfer',
             'gross_amount' => '100000',
             'settlement_time' => '2026-04-15 12:30:00',
-        ]);
+        ]));
 
         $response->assertOk();
 
@@ -97,13 +118,13 @@ class DonationFinancialTrackingTest extends TestCase
             'status' => 'pending',
         ]);
 
-        $response = $this->postJson('/api/midtrans/notification', [
+        $response = $this->postJson('/api/midtrans/notification', $this->signMidtransPayload([
             'order_id' => $donation->donation_code,
             'transaction_status' => 'settlement',
             'payment_type' => 'qris',
             'gross_amount' => '10000',
             'settlement_time' => '2026-04-15 12:35:00',
-        ]);
+        ]));
 
         $response->assertOk();
 
