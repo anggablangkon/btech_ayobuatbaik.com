@@ -462,75 +462,96 @@ Semoga Allah membalas semua kebaikan Anda. Aamiin 🤲";
 
     private function sendMetaPixelEvent($eventName, $customData, $donation, $eventId = null)
     {
-        $pixelId = config('services.meta.pixel_id');
-        $accessToken = config('services.meta.access_token');
+        $pixelId = (string) config('services.meta.pixel_id');
+        $accessToken = (string) config('services.meta.access_token');
+        $apiVersion = (string) config('services.meta.api_version', 'v26.0');
 
-        if (!$accessToken) {
-            Log::warning('Meta Pixel Access Token not configured');
+        if ($pixelId === '' || $accessToken === '') {
+            Log::warning('Meta Pixel ID or Access Token not configured');
             return;
         }
 
-        try {
-            // 📊 Build user_data with enhanced parameters for better Event Match Quality
-            $userData = [
-                // Core parameters (already sending 100%)
-                'em' => $donation->donor_email 
-                    ? hash('sha256', strtolower(trim($donation->donor_email))) 
-                    : null,
-                'ph' => hash('sha256', preg_replace('/[^0-9]/', '', $donation->donor_phone)),
-                'client_user_agent' => request()->header('User-Agent'),
-                'client_ip_address' => request()->ip(),
-            ];
+        // Capture request context before deferring execution after HTTP response
+        $userAgent = request()->header('User-Agent');
+        $ipAddress = request()->ip();
+        $fbc = request()->cookie('_fbc');
+        $fbp = request()->cookie('_fbp');
+        $eventSourceUrl = url()->current();
 
-            // 🔥 NEW: Add fbc (Click ID) from cookie - +22% potential increase
-            $fbc = request()->cookie('_fbc');
-            if ($fbc) {
-                $userData['fbc'] = $fbc;
+        dispatch(function () use (
+            $eventName,
+            $customData,
+            $donation,
+            $eventId,
+            $pixelId,
+            $accessToken,
+            $apiVersion,
+            $userAgent,
+            $ipAddress,
+            $fbc,
+            $fbp,
+            $eventSourceUrl
+        ) {
+            try {
+                // Build user_data with normalized E.164 (without '+') & non-null PII for higher EMQ
+                $userData = [
+                    'client_user_agent' => $userAgent,
+                    'client_ip_address' => $ipAddress,
+                ];
+
+                $email = trim((string) ($donation->donor_email ?? ''));
+                if ($email !== '') {
+                    $userData['em'] = hash('sha256', strtolower($email));
+                }
+
+                $normalizedPhone = Fonnte::normalize((string) ($donation->donor_phone ?? ''));
+                if ($normalizedPhone !== '') {
+                    $userData['ph'] = hash('sha256', $normalizedPhone);
+                }
+
+                if ($fbc) {
+                    $userData['fbc'] = $fbc;
+                }
+
+                if ($fbp) {
+                    $userData['fbp'] = $fbp;
+                }
+
+                if ($donation->user_id) {
+                    $userData['external_id'] = hash('sha256', (string) $donation->user_id);
+                }
+
+                $nameParts = explode(' ', trim((string) ($donation->donor_name ?? '')));
+                if (! empty($nameParts[0])) {
+                    $userData['fn'] = hash('sha256', strtolower($nameParts[0]));
+                }
+
+                $eventData = [
+                    'event_name' => $eventName,
+                    'event_time' => time(),
+                    'action_source' => 'website',
+                    'user_data' => $userData,
+                    'custom_data' => $customData,
+                    'event_source_url' => $eventSourceUrl,
+                ];
+
+                if ($eventId) {
+                    $eventData['event_id'] = $eventId;
+                }
+
+                $response = Http::timeout(5)->post("https://graph.facebook.com/{$apiVersion}/{$pixelId}/events", [
+                    'data' => [$eventData],
+                    'access_token' => $accessToken,
+                ]);
+
+                if ($response->successful()) {
+                    Log::debug("Meta Pixel: {$eventName} sent", ['emq_params' => array_keys($userData)]);
+                } else {
+                    Log::warning("Meta Pixel: {$eventName} failed", ['status' => $response->status()]);
+                }
+            } catch (Exception $e) {
+                Log::error('Meta Pixel Error: ' . $e->getMessage());
             }
-
-            // 🔥 NEW: Add fbp (Browser ID) from cookie - +18% potential increase
-            $fbp = request()->cookie('_fbp');
-            if ($fbp) {
-                $userData['fbp'] = $fbp;
-            }
-
-            // 🔥 NEW: Add external_id (User ID) - +18% potential increase
-            if ($donation->user_id) {
-                $userData['external_id'] = hash('sha256', (string) $donation->user_id);
-            }
-
-            // 🔥 NEW: Add first name if available - +11% potential increase
-            $nameParts = explode(' ', $donation->donor_name ?? '');
-            if (!empty($nameParts[0])) {
-                $userData['fn'] = hash('sha256', strtolower(trim($nameParts[0])));
-            }
-
-            $eventData = [
-                'event_name' => $eventName,
-                'event_time' => time(),
-                'action_source' => 'website',
-                'user_data' => $userData,
-                'custom_data' => $customData,
-                'event_source_url' => url()->current(),
-            ];
-
-            // Add event_id for deduplication if provided
-            if ($eventId) {
-                $eventData['event_id'] = $eventId;
-            }
-
-            $response = Http::timeout(5)->post("https://graph.facebook.com/v18.0/{$pixelId}/events", [
-                'data' => [$eventData],
-                'access_token' => $accessToken,
-            ]);
-
-            if ($response->successful()) {
-                Log::debug("Meta Pixel: {$eventName} sent", ['emq_params' => array_keys($userData)]);
-            } else {
-                Log::warning("Meta Pixel: {$eventName} failed", ['status' => $response->status()]);
-            }
-        } catch (Exception $e) {
-            Log::error('Meta Pixel Error: ' . $e->getMessage());
-        }
+        })->afterResponse();
     }
 }

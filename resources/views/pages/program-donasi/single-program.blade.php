@@ -605,9 +605,15 @@
 
                         const donationCode = data.donation_code;
                         
+                        // Normalize phone to 62... (E.164 without '+') to match server CAPI hash
+                        const rawDigits = donorPhone.replace(/[^0-9]/g, '');
+                        const normalizedPhone = rawDigits.startsWith('08')
+                            ? '62' + rawDigits.slice(1)
+                            : (rawDigits.startsWith('8') ? '62' + rawDigits : rawDigits);
+
                         // Prepare hashed data for Advanced Matching
                         const hashedEmail = await hashPII(donorEmail);
-                        const hashedPhone = await hashPII(donorPhone.replace(/[^0-9]/g, ''));
+                        const hashedPhone = await hashPII(normalizedPhone);
 
                         // Track Donasi Pending dengan eventID untuk deduplication & Advanced Matching
                         if (typeof fbq !== 'undefined') {

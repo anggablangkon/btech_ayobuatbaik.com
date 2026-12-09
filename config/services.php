@@ -59,6 +59,7 @@ return [
     "meta" => [
         "pixel_id" => env("META_PIXEL_ID"),
         "access_token" => env("META_PIXEL_ACCESS_TOKEN"),
+        "api_version" => env("META_GRAPH_API_VERSION", "v26.0"),
     ],
     "fonnte" => [
         "token" => env("FONNTE_API_KEY"),

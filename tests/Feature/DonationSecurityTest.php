@@ -236,4 +236,68 @@ class DonationSecurityTest extends TestCase
         $ownerResponse->assertSee('081234567890');
         $ownerResponse->assertSee('donatur@example.com');
     }
+
+    #[Test]
+    public function capi_tidak_mengirim_request_jika_pixel_id_kosong(): void
+    {
+        config([
+            'services.meta.pixel_id' => '',
+            'services.meta.access_token' => 'test-meta-token',
+        ]);
+
+        $program = $this->createProgram();
+        $donation = $this->createDonation($program);
+
+        $payload = $this->signMidtransPayload([
+            'order_id' => $donation->donation_code,
+            'transaction_status' => 'settlement',
+            'payment_type' => 'qris',
+            'gross_amount' => '50000.00',
+        ]);
+
+        $this->postJson('/api/midtrans/notification', $payload)->assertOk();
+
+        Http::assertNothingSent();
+    }
+
+    #[Test]
+    public function capi_menormalisasi_nomor_hp_ke_62_dan_skip_email_kosong_dengan_versi_terbaru(): void
+    {
+        config([
+            'services.meta.pixel_id' => '1234567890',
+            'services.meta.access_token' => 'test-meta-token',
+            'services.meta.api_version' => 'v26.0',
+        ]);
+
+        $program = $this->createProgram();
+        $donation = $this->createDonation($program, [
+            'donor_phone' => '0812-3456-7890',
+            'donor_email' => null,
+        ]);
+
+        $payload = $this->signMidtransPayload([
+            'order_id' => $donation->donation_code,
+            'transaction_status' => 'settlement',
+            'payment_type' => 'qris',
+            'gross_amount' => '50000.00',
+        ]);
+
+        $this->postJson('/api/midtrans/notification', $payload)->assertOk();
+
+        $expectedPhoneHash = hash('sha256', '6281234567890');
+
+        Http::assertSent(function ($request) use ($expectedPhoneHash, $donation) {
+            if ($request->url() !== 'https://graph.facebook.com/v26.0/1234567890/events') {
+                return false;
+            }
+
+            $event = $request->data()['data'][0] ?? [];
+            $userData = $event['user_data'] ?? [];
+
+            return ($event['event_name'] ?? null) === 'Donate'
+                && ($event['event_id'] ?? null) === $donation->donation_code
+                && ($userData['ph'] ?? null) === $expectedPhoneHash
+                && ! array_key_exists('em', $userData);
+        });
+    }
 }
